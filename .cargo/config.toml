@@ -1,0 +1,8 @@
+[env]
+LUA_INC = { value = "third_party/luajit/src", relative = true, force = true }
+# island-script supplies the target-specific import library directory at final link.
+LUA_LIB = { value = "", force = true }
+LUA_LIB_NAME = { value = "lua51", force = true }
+LUA_LINK = { value = "dylib", force = true }
+# libz-sys 即使启用 static 也优先探测 vcpkg；让 MSVC 总是静态编译锁定版 zlib。
+VCPKGRS_NO_ZLIB = "1"

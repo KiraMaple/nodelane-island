@@ -1,0 +1,54 @@
+[package]
+name = "island-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+dev-tools = []
+
+[dependencies]
+base64 = "0.22"
+curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "poll_7_68_0"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+island-core = { path = "../island-core" }
+mlua = { version = "0.12.3", default-features = false, features = ["luajit"] }
+qrcodegen = "1.8"
+regex = "1"
+ring = "0.17"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+spdx = "0.13"
+thiserror = "2"
+toml = "0.8"
+toml_edit = { version = "=0.22.27", features = ["serde"] }
+tracing = "0.1"
+url = "2"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows = { version = "=0.62.2", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications_Management",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

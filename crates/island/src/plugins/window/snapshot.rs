@@ -1,0 +1,269 @@
+use super::{Window, autostart};
+use crate::plugins::edits::active_hotkey;
+use island_core::prefs::window::Plugin;
+use island_script::{
+    Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginRouter, PluginSpec,
+    setting_from_toml,
+};
+use island_win::HotkeyStatus;
+use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::UNIX_EPOCH};
+use toml::{Table, Value};
+
+fn config_error(line: Option<usize>) -> String {
+    let reason = line.map_or_else(
+        || "无法读取".into(),
+        |n| format!("存在语法错误（第 {n} 行）"),
+    );
+    format!("config.toml {reason}，当前沿用上次有效配置")
+}
+
+fn effective(spec: &PluginSpec, file: &Table) -> Option<Table> {
+    let overrides = file
+        .get("plugins")
+        .and_then(|plugins| plugins.get(&spec.id))
+        .and_then(|plugin| plugin.get("settings"))
+        .and_then(Value::as_table);
+    // 也要覆盖“复原最后一项”产生的空表。外部非法值沿用发现阶段逐项校正的结果。
+    spec.validate_settings(overrides.unwrap_or(&Table::new()))
+        .ok()
+}
+
+fn plugin(
+    routes: &PluginRouter,
+    diagnostic: PluginDiagnostics,
+    file: Option<&Table>,
+    last: Option<&Plugin>,
+    detail: bool,
+) -> Plugin {
+    let spec = &diagnostic.spec;
+    let mut log = String::new();
+    if detail {
+        for issue in &spec.settings_diagnostics {
+            let _ = writeln!(log, "Settings {}：{}\r", issue.key, issue.reason);
+        }
+    }
+    for entry in diagnostic.recent_log.iter().rev() {
+        let time = entry.time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let level = match entry.level {
+            LogLevel::Warning => "警告",
+            LogLevel::Error => "错误",
+        };
+        let _ = write!(
+            log,
+            "{}.{:03} {level}",
+            time.as_secs(),
+            time.subsec_millis()
+        );
+        if let Some(generation) = entry.generation {
+            let _ = write!(log, " #{generation}");
+        }
+        let _ = writeln!(log, " {}\r", entry.message);
+    }
+    // 相同代次的运行状态与日志更新无需反复读文件、解码图标。
+    let image = match last.filter(|p| {
+        p.generation == diagnostic.generation && p.source == spec.source && p.icon == spec.icon
+    }) {
+        Some(old) => old.image.clone(),
+        None => spec.decode_icon(32.).unwrap_or_default(),
+    };
+    if detail
+        && image.is_none()
+        && let Some(island_core::prefs::PluginIcon::Asset(path)) = &spec.icon
+    {
+        let _ = writeln!(log, "无法读取插件图标：{path}\r");
+    }
+    let schema = if detail {
+        spec.schema.clone()
+    } else {
+        Default::default()
+    };
+    let settings = if schema.is_empty() {
+        Default::default()
+    } else {
+        // 详情可能比文件监听先发现语法错误。优先用本代已投递值，离线时才沿用同来源的缓存。
+        let merged = match file {
+            Some(file) => effective(spec, file),
+            None => routes.delivered_settings(&diagnostic),
+        };
+        if file.is_none()
+            && merged.is_none()
+            && let Some(old) = last.filter(|p| {
+                p.origin == spec.origin && p.source == spec.source && p.schema == schema
+            })
+        {
+            old.settings.clone()
+        } else {
+            let values = merged.as_ref().unwrap_or(&spec.settings);
+            schema
+                .iter()
+                .map(|(key, declaration)| {
+                    let value = values
+                        .get(key)
+                        .map(setting_from_toml)
+                        .unwrap_or_else(|| declaration.default.clone());
+                    (key.to_owned(), value)
+                })
+                .collect()
+        }
+    };
+    let mut secrets = BTreeSet::new();
+    for (key, declaration) in schema.iter() {
+        // 页面只接收槽是否存在，不读取凭据内容。
+        if let Some(slot) = declaration.secret_slot(key, &settings[key]) {
+            match Credentials::for_plugin(spec).and_then(|store| store.has(slot)) {
+                Ok(true) => {
+                    secrets.insert(key.to_owned());
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    let _ = writeln!(log, "无法读取本机凭据状态\r");
+                }
+            }
+        }
+    }
+    // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
+    let running = diagnostic.health.running();
+    Plugin {
+        id: spec.id.as_str().into(),
+        origin: spec.origin.clone(),
+        name: spec.name.clone(),
+        version: spec.version.clone(),
+        author: spec.author.clone(),
+        description: spec.description.clone(),
+        source: spec.source.clone(),
+        directory_plugin: spec.directory_plugin,
+        icon: spec.icon.clone(),
+        image,
+        policy: spec.policy.clone(),
+        schema,
+        settings,
+        secrets,
+        notification_sources: diagnostic.notification_sources,
+        reported_priority: diagnostic.reported_priority,
+        activities: diagnostic.activities,
+        health: diagnostic.health,
+        generation: diagnostic.generation,
+        listens_to_settings: diagnostic.listens_to_settings,
+        dynamic_preferences: running && diagnostic.capabilities.preferences,
+        preview: running && diagnostic.capabilities.preview,
+        settings_revision: diagnostic.settings_revision,
+        log,
+    }
+}
+
+impl Window {
+    pub(super) fn update(&mut self, snapshot: DiagnosticsSnapshot) {
+        let state = &mut self.state;
+        state.error = snapshot.writer_error;
+        state.config_error = snapshot.config_error.map(|e| config_error(e.line));
+        let environment = &mut state.environment;
+        if environment.version.is_empty() {
+            environment.version = env!("CARGO_PKG_VERSION").into();
+            environment.luajit =
+                island_script::verify_runtime().unwrap_or_else(|_| "无法读取".into());
+            match autostart::enabled() {
+                Ok(enabled) => environment.autostart = enabled,
+                Err(_) => state.error = Some("读取开机自动启动状态失败".into()),
+            }
+        }
+        let globals = snapshot.globals;
+        environment.monitor_policy = globals.monitor_policy;
+        environment.scale = globals.scale;
+        environment.idle_visible = globals.idle_visible;
+        environment.reduced_motion = globals.reduced_motion;
+        environment.fullscreen_hide = globals.fullscreen_hide;
+        environment.log_failed = crate::logging::Log::failed();
+        environment.notification_error = globals.notification_error_line.map(|line| {
+            format!("config.toml 第 {line} 行的系统通知来源无效。notification_sources 应按插件列出应用 ID 数组，已忽略无效项。")
+        });
+        environment.hotkey = globals.hotkey;
+        let hotkey = self.controls.ui.hotkey_status();
+        environment.active_hotkey = active_hotkey(hotkey);
+        environment.hotkey_error = globals
+            .hotkey_error
+            .map(|error| {
+                let at = error
+                    .line
+                    .map_or_else(String::new, |line| format!("（第 {line} 行）"));
+                format!("config.toml 中的快捷键无效{at}，沿用上次有效快捷键")
+            })
+            .or_else(|| {
+                if let HotkeyStatus::Conflict { requested, active } = hotkey {
+                    let suffix = active.map_or_else(
+                        || "暂无可用快捷键".into(),
+                        |key| format!("保留原快捷键 {key}"),
+                    );
+                    Some(format!("{requested} 已被其他程序占用，{suffix}"))
+                } else {
+                    None
+                }
+            });
+        // 到期和撤销都由写入线程主动通知，关窗无需转移计时器。
+        state.undo = snapshot.undo.map(|notice| (notice.id, notice.title));
+        state.scanning = snapshot.scanning;
+        state.placements = snapshot.placements.into();
+        state.rejected = snapshot.rejected.into_iter().map(Into::into).collect();
+        // 库、总览和渠道只消费摘要，避免为非选中插件读文档、验证 Settings 或查询 CredMan。
+        let selected = self
+            .selected
+            .as_deref()
+            .and_then(|id| snapshot.plugins.iter().find(|p| p.spec.id == id));
+        state.detail = selected.and(self.selected.clone());
+        let file = if state.config_error.is_none()
+            && selected.is_some_and(|p| !p.spec.schema.is_empty())
+        {
+            match self.runtime.writers.config.overrides() {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    if let Some(syntax) = error.downcast_ref::<crate::config_writer::SyntaxError>()
+                    {
+                        state.config_error = Some(config_error(Some(syntax.line)));
+                    } else {
+                        state.error = Some("读取待保存的偏好失败".into());
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // 新旧列表都按诊断 id 升序，新增插件不消耗后面的历史。
+        let mut history = state.plugins.iter().peekable();
+        let plugins: Arc<[_]> = snapshot
+            .plugins
+            .into_iter()
+            .map(|p| {
+                let id = p.spec.id.as_str();
+                while history.next_if(|old| old.id.as_ref() < id).is_some() {}
+                let last = history.next_if(|old| old.id.as_ref() == id);
+                let detail = state.detail.as_deref() == Some(id);
+                plugin(&self.runtime.routes, p, file.as_ref(), last, detail)
+            })
+            .collect();
+        // 全局「打扰与渠道」没有选中会话；试发失败只随发起它的运行代次保留。
+        if let Some((id, _)) = &state.trial_error {
+            let generation = |list: &[Plugin]| {
+                list.iter()
+                    .find(|p| p.id == id.plugin && p.preview)
+                    .and_then(|p| p.generation)
+            };
+            if generation(&plugins).is_none_or(|g| Some(g) != generation(&state.plugins)) {
+                state.trial_error = None;
+            }
+        }
+        // 仅在插件已应用 Settings 后才刷新预览；切等级不能复用上一档的视图。
+        let current = |id: &island_core::activity::ChannelId| {
+            let key = |list: &[Plugin]| {
+                let p = list.iter().find(|p| p.id == id.plugin && p.preview)?;
+                let (base, prefs) = p.policy.channel_config(&id.channel)?;
+                Some((p.generation?, p.settings_revision, prefs.apply(base)))
+            };
+            key(&plugins).is_some_and(|k| Some(k) == key(&state.plugins))
+        };
+        state.previews.retain(|id, _| current(id));
+        self.cards.retain(|job| current(&job.channel));
+        // 已发出的试发随输入失效直接撤销，绝不自动重试。
+        self.trial.take_if(|job| !current(&job.channel));
+        state.plugins = plugins;
+    }
+}

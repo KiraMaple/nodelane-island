@@ -1,0 +1,626 @@
+//! 私有管道协议。只在后台线程编解码，字段穷举在 schema 中，核心模型不依赖传输库。
+use super::{Down, Up};
+use std::{
+    any::{Any, TypeId},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
+    io::{self, Read, Write},
+    num::NonZeroU16,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
+
+// 一次仅允许一个请求在途。快照包含已解码图片，命令只有表单值和标识。
+const MAX_SNAPSHOT: usize = 128 << 20;
+const MAX_COMMAND: usize = 8 << 20;
+const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;
+
+trait Wire: Sized {
+    fn put(&self, out: &mut Output);
+    fn get(input: &mut Input<'_>) -> Option<Self>;
+}
+
+// 仅引用上一份快照或本帧已发送的对象。弱引用防止地址复用，管道中只出现序号；
+// 即使文本相同，新错误/页面也必须保留独立身份，避免重放提示或误投迟到的编辑。
+type Key = (TypeId, usize);
+// 先序排列，长度包括本节点。复用外层（如 Catalog）时连同其内部图片一起带到下一帧，
+// 否则外层随后重建会重发全部像素。索引和子树长度由两端独立生成。
+#[derive(Clone)]
+struct Entry {
+    value: Rc<dyn Any>,
+    span: usize,
+}
+
+#[derive(Default)]
+struct Sent {
+    ids: HashMap<Key, usize>,
+    entries: Vec<(Key, Entry)>,
+}
+type Received = Vec<Entry>;
+const CURRENT: u32 = 1 << 31;
+
+#[derive(Default)]
+pub(super) struct Output {
+    data: Vec<u8>,
+    previous: Sent,
+    next: Sent,
+    preview_bytes: usize,
+}
+
+impl Output {
+    fn send(
+        &mut self,
+        pipe: &mut impl Write,
+        value: &impl Wire,
+        limit: usize,
+        keep: bool,
+    ) -> io::Result<()> {
+        self.data.clear();
+        self.preview_bytes = 0;
+        self.next.ids.clear();
+        self.next.entries.clear();
+        value.put(self);
+        if self.data.len() > limit {
+            return Err(INVALID.into());
+        }
+        pipe.write_all(&(self.data.len() as u32).to_le_bytes())?;
+        pipe.write_all(&self.data)?;
+        pipe.flush()?;
+        // 浏览过大图后不让管道缓冲在宿主中一直保留到关窗。
+        if self.data.capacity() > 1 << 20 {
+            self.data = Vec::new();
+        }
+        if keep {
+            std::mem::swap(&mut self.previous, &mut self.next);
+            self.next.entries.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn down(&mut self, pipe: &mut impl Write, value: &Down) -> io::Result<()> {
+        self.send(pipe, value, MAX_SNAPSHOT, matches!(value, Down::Data(_)))
+    }
+
+    fn shared<T: ?Sized + 'static>(&mut self, value: &Arc<T>, write: impl FnOnce(&mut Self)) {
+        let key = (TypeId::of::<T>(), Arc::as_ptr(value).cast::<()>() as usize);
+        if let Some(&index) = self.next.ids.get(&key) {
+            (CURRENT | (index as u32 + 1)).put(self);
+            return;
+        }
+        let index = self.next.entries.len();
+        if let Some(&old) = self.previous.ids.get(&key) {
+            (old as u32 + 1).put(self);
+            let span = self.previous.entries[old].1.span;
+            for (key, entry) in &self.previous.entries[old..old + span] {
+                self.next.ids.entry(*key).or_insert(self.next.entries.len());
+                self.next.entries.push((*key, entry.clone()));
+            }
+            return;
+        }
+        0u32.put(self);
+        self.next.ids.insert(key, index);
+        self.next.entries.push((
+            key,
+            Entry {
+                value: Rc::new(Arc::downgrade(value)),
+                span: 0,
+            },
+        ));
+        write(self);
+        self.next.entries[index].1.span = self.next.entries.len() - index;
+    }
+}
+
+impl Up {
+    pub fn send(&self) -> io::Result<()> {
+        Output::default().send(&mut io::stdout().lock(), self, MAX_COMMAND, false)
+    }
+
+    pub(super) fn read(pipe: &mut impl Read) -> io::Result<Self> {
+        read(pipe, MAX_COMMAND, &[], &mut Vec::new())
+    }
+}
+
+#[derive(Default)]
+pub struct Inbox(Received);
+
+impl Inbox {
+    pub fn down(&mut self, pipe: &mut impl Read) -> io::Result<Down> {
+        let mut next = Vec::new();
+        let message = read(pipe, MAX_SNAPSHOT, &self.0, &mut next)?;
+        if matches!(message, Down::Data(_)) {
+            self.0 = next;
+        }
+        Ok(message)
+    }
+}
+
+struct Input<'a> {
+    data: &'a [u8],
+    previous: &'a [Entry],
+    next: &'a mut Received,
+    depth: u8,
+    budget: usize,
+}
+
+fn read<T: Wire>(
+    pipe: &mut impl Read,
+    limit: usize,
+    previous: &[Entry],
+    next: &mut Received,
+) -> io::Result<T> {
+    let mut size = [0; 4];
+    pipe.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if size > limit {
+        return Err(INVALID.into());
+    }
+    let mut data = vec![0; size];
+    pipe.read_exact(&mut data)?;
+    let mut input = Input {
+        data: &data,
+        previous,
+        next,
+        depth: 96,
+        budget: limit * 2,
+    };
+    T::get(&mut input)
+        .filter(|_| input.data.is_empty())
+        .ok_or_else(|| INVALID.into())
+}
+
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        self.data.split_off(..n)
+    }
+
+    fn count<T>(&mut self) -> Option<usize> {
+        let n = u32::get(self)? as usize;
+        self.budget = self
+            .budget
+            .checked_sub(n.checked_mul(size_of::<T>().max(1))?)?;
+        (n <= self.data.len()).then_some(n)
+    }
+
+    fn shared<T: ?Sized + 'static>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Option<Arc<T>>,
+    ) -> Option<Arc<T>> {
+        let id = u32::get(self)?;
+        if id & CURRENT != 0 {
+            return self
+                .next
+                .get((id ^ CURRENT).checked_sub(1)? as usize)?
+                .value
+                .downcast_ref::<Arc<T>>()
+                .cloned();
+        }
+        if id != 0 {
+            let start = id as usize - 1;
+            let entry = self.previous.get(start)?;
+            let value = entry.value.downcast_ref::<Arc<T>>()?.clone();
+            self.budget = self
+                .budget
+                .checked_sub(entry.span.checked_mul(size_of::<Entry>())?)?;
+            self.next
+                .extend_from_slice(self.previous.get(start..start + entry.span)?);
+            return Some(value);
+        }
+        let slot = self.next.len();
+        self.next.push(Entry {
+            value: Rc::new(()),
+            span: 0,
+        });
+        let value = read(self)?;
+        self.next[slot] = Entry {
+            value: Rc::new(value.clone()),
+            span: self.next.len() - slot,
+        };
+        Some(value)
+    }
+}
+
+macro_rules! numbers {
+    ($($ty:ty),+) => {$(
+        impl Wire for $ty {
+            fn put(&self, out: &mut Output) {
+                out.data.extend_from_slice(&self.to_le_bytes());
+            }
+            fn get(input: &mut Input<'_>) -> Option<Self> {
+                Some(Self::from_le_bytes(input.take(size_of::<Self>())?.try_into().ok()?))
+            }
+        }
+    )+};
+}
+numbers!(u8, u16, u32, i32, u64, i64, f32, f64, usize);
+
+impl Wire for bool {
+    fn put(&self, out: &mut Output) {
+        u8::from(*self).put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        match u8::get(input)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Wire for NonZeroU16 {
+    fn put(&self, out: &mut Output) {
+        self.get().put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Self::new(u16::get(input)?)
+    }
+}
+
+impl Wire for () {
+    fn put(&self, _: &mut Output) {}
+    fn get(_: &mut Input<'_>) -> Option<Self> {
+        Some(())
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn put(&self, out: &mut Output) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Some((A::get(input)?, B::get(input)?))
+    }
+}
+
+impl<T: Wire> Wire for Option<T> {
+    fn put(&self, out: &mut Output) {
+        self.is_some().put(out);
+        if let Some(value) = self {
+            value.put(out);
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Some(if bool::get(input)? {
+            Some(T::get(input)?)
+        } else {
+            None
+        })
+    }
+}
+
+impl<T: Wire, E: Wire> Wire for Result<T, E> {
+    fn put(&self, out: &mut Output) {
+        self.is_ok().put(out);
+        match self {
+            Ok(v) => v.put(out),
+            Err(e) => e.put(out),
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Some(if bool::get(input)? {
+            Ok(T::get(input)?)
+        } else {
+            Err(E::get(input)?)
+        })
+    }
+}
+
+impl<T: Wire> Wire for Box<T> {
+    fn put(&self, out: &mut Output) {
+        (**self).put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Some(Box::new(T::get(input)?))
+    }
+}
+
+impl<T: Wire + 'static> Wire for Arc<T> {
+    fn put(&self, out: &mut Output) {
+        out.shared(self, |out| (**self).put(out));
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        input.shared(|input| Some(Arc::new(T::get(input)?)))
+    }
+}
+
+impl<T: Wire + 'static> Wire for Arc<[T]> {
+    fn put(&self, out: &mut Output) {
+        out.shared(self, |out| {
+            (self.len() as u32).put(out);
+            for v in self.iter() {
+                v.put(out);
+            }
+        });
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        input.shared(|input| Some(Vec::get(input)?.into()))
+    }
+}
+
+impl<T: Wire> Wire for Vec<T> {
+    fn put(&self, out: &mut Output) {
+        (self.len() as u32).put(out);
+        for v in self {
+            v.put(out);
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        (0..input.count::<T>()?).map(|_| T::get(input)).collect()
+    }
+}
+
+impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
+    fn put(&self, out: &mut Output) {
+        (self.len() as u32).put(out);
+        for (k, v) in self {
+            k.put(out);
+            v.put(out);
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        (0..input.count::<(K, V)>()?)
+            .map(|_| <(K, V)>::get(input))
+            .collect()
+    }
+}
+
+impl<T: Wire + Ord> Wire for BTreeSet<T> {
+    fn put(&self, out: &mut Output) {
+        (self.len() as u32).put(out);
+        for v in self {
+            v.put(out);
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        (0..input.count::<T>()?).map(|_| T::get(input)).collect()
+    }
+}
+
+fn put_bytes(out: &mut Output, bytes: &[u8]) {
+    (bytes.len() as u32).put(out);
+    out.data.extend_from_slice(bytes);
+}
+
+impl Wire for Box<[u8]> {
+    fn put(&self, out: &mut Output) {
+        put_bytes(out, self);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        let n = input.count::<u8>()?;
+        Some(input.take(n)?.into())
+    }
+}
+
+impl Wire for String {
+    fn put(&self, out: &mut Output) {
+        put_bytes(out, self.as_bytes());
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        let n = input.count::<u8>()?;
+        Some(std::str::from_utf8(input.take(n)?).ok()?.to_owned())
+    }
+}
+
+impl Wire for Box<str> {
+    fn put(&self, out: &mut Output) {
+        put_bytes(out, self.as_bytes());
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Some(String::get(input)?.into())
+    }
+}
+
+impl Wire for Arc<str> {
+    fn put(&self, out: &mut Output) {
+        out.shared(self, |out| put_bytes(out, self.as_bytes()));
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        input.shared(|input| Some(String::get(input)?.into()))
+    }
+}
+
+impl Wire for PathBuf {
+    fn put(&self, out: &mut Output) {
+        self.as_os_str().encode_wide().collect::<Vec<_>>().put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        let units = Vec::<u16>::get(input)?;
+        (!units.contains(&0)).then(|| OsString::from_wide(&units).into())
+    }
+}
+
+mod schema;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use island_core::prefs::{
+        PrefsPage,
+        window::{Command, Session, Snapshot},
+    };
+
+    #[test]
+    fn welcome_and_selected_tickets_round_trip_before_settings_activation() -> io::Result<()> {
+        use island_core::prefs::{store::Action, window::Target};
+        let mut out = Output::default();
+        let mut bytes = Vec::new();
+        out.down(
+            &mut bytes,
+            &Down::Start("test".into(), Target::Home, None, None),
+        )?;
+        out.down(&mut bytes, &Down::Activate(1, Target::Welcome))?;
+        out.down(
+            &mut bytes,
+            &Down::Activate(2, Target::Settings("test".into())),
+        )?;
+        let mut inbox = Inbox::default();
+        let mut pipe = bytes.as_slice();
+        assert!(matches!(
+            inbox.down(&mut pipe)?,
+            Down::Start(_, Target::Home, _, _)
+        ));
+        assert!(matches!(
+            inbox.down(&mut pipe)?,
+            Down::Activate(1, Target::Welcome)
+        ));
+        assert!(
+            matches!(inbox.down(&mut pipe)?, Down::Activate(2, Target::Settings(id)) if &*id == "test")
+        );
+        bytes.clear();
+        out.send(&mut bytes, &Up::Activated(1), MAX_COMMAND, false)?;
+        assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));
+        bytes.clear();
+        let tickets = vec!["a".repeat(64), "b".repeat(64)];
+        let action = Action::InstallSelected(tickets.clone());
+        out.send(
+            &mut bytes,
+            &Up::Batch(1, vec![Command::Store(action)]),
+            MAX_COMMAND,
+            false,
+        )?;
+        assert!(
+            matches!(Up::read(&mut bytes.as_slice())?, Up::Batch(1, commands)
+            if matches!(&commands[..], [Command::Store(Action::InstallSelected(got))] if got == &tickets))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn large_preview_keeps_its_aspect_and_shares_one_thumbnail() {
+        use island_core::view::{DecodedImage, Image, ImageFit};
+        let image = Image {
+            source: Arc::new(DecodedImage {
+                natural: (8, 4),
+                width: 8,
+                height: 4,
+                source_hash: 7,
+                bgra: (0..128).collect(),
+            }),
+            size: None,
+            corner: None,
+            fit: ImageFit::Contain,
+        };
+        // 只剩 16 字节时，超预算的两次引用应共用一张 2×1 的缩略图。
+        let mut out = Output {
+            preview_bytes: MAX_SNAPSHOT / 4 - 16,
+            ..Default::default()
+        };
+        (image.clone(), image).put(&mut out);
+        let mut bytes = (out.data.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(out.data);
+        let (a, b): (Image, Image) = read(&mut bytes.as_slice(), 1024, &[], &mut vec![]).unwrap();
+        assert!(Arc::ptr_eq(&a.source, &b.source));
+        assert_eq!(a.source.natural, (8, 4));
+        assert_eq!((a.source.width, a.source.height), (2, 1));
+        assert_eq!(&*a.source.bgra, &[72, 73, 74, 75, 88, 89, 90, 91]);
+    }
+
+    #[test]
+    fn reused_container_preserves_nested_objects_across_a_rebuild() {
+        let mut out = Output::default();
+        let mut previous = vec![];
+        let mut transfer = |value: Arc<Vec<Arc<str>>>| {
+            let mut bytes = Vec::new();
+            out.send(&mut bytes, &value, 1024, true).unwrap();
+            let mut next = vec![];
+            let result: Arc<Vec<Arc<str>>> =
+                read(&mut bytes.as_slice(), 1024, &previous, &mut next).unwrap();
+            previous = next;
+            result
+        };
+        let original = Arc::new(vec![Arc::from("a"), Arc::from("b")]);
+        let first = transfer(original.clone());
+        let same = transfer(original.clone());
+        assert!(Arc::ptr_eq(&first, &same));
+        let changed = transfer(Arc::new(vec![original[1].clone(), Arc::from("c")]));
+        assert!(Arc::ptr_eq(&first[1], &changed[0]));
+    }
+
+    #[test]
+    fn refresh_keeps_page_and_preview_but_delivers_new_errors() {
+        use island_core::{
+            activity::ChannelId,
+            prefs::PreviewResponse,
+            view::{CanvasOp, Color, Rect, TextStyle, View, ViewKind},
+        };
+        let mut preview = PreviewResponse {
+            views: Default::default(),
+            accent: None,
+        };
+        let tile = CanvasOp::Rect {
+            rect: Rect::new(0., 0., 48., 26.),
+            color: Color::TEXT_PRIMARY.into(),
+            corner: 0.,
+        };
+        let body = View::new(ViewKind::ScrollText {
+            content: "预览🙂\r\n\n".repeat(300).into(),
+            style: TextStyle::Caption,
+            color: Some(Color::rgba(0x12345678)),
+            generation: 42,
+        });
+        preview.views.expanded.background = Some(View::canvas(48., 26., [tile]).key("reader"));
+        preview.views.expanded.bottom = Some(body.key("reader"));
+        let previews =
+            BTreeMap::from([(ChannelId::new("fixture", "reader"), Ok(Arc::new(preview)))]);
+        let mut snapshot = Snapshot {
+            previews: previews.clone(),
+            error: Some("写入失败".into()),
+            session: Some(Session {
+                id: 15,
+                plugin: "fixture".into(),
+                error: None,
+                page: Some(Arc::new(PrefsPage {
+                    tabs: vec![],
+                    subview: None,
+                })),
+            }),
+            ..Default::default()
+        };
+        let mut out = Output::default();
+        let mut inbox = Inbox::default();
+        let mut transfer = |s| {
+            let mut bytes = Vec::new();
+            out.down(&mut bytes, &Down::Data(Box::new((1, s)))).unwrap();
+            let Down::Data(data) = inbox.down(&mut bytes.as_slice()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(data.1.previews, previews);
+            (data.1.session.unwrap().page.unwrap(), data.1.error.unwrap())
+        };
+        let (page, error) = transfer(snapshot.clone());
+        let (same, old) = transfer(snapshot.clone());
+        assert!(Arc::ptr_eq(&page, &same) && Arc::ptr_eq(&error, &old));
+        snapshot.error = Some("写入失败".into());
+        let (same, new) = transfer(snapshot);
+        assert!(Arc::ptr_eq(&page, &same) && !Arc::ptr_eq(&error, &new));
+    }
+
+    #[test]
+    fn reject_truncated_and_oversized_commands_before_dispatch() {
+        let scale = island_core::IslandScale::fixed(125).unwrap();
+        let commands = vec![Command::FullscreenHide(true), Command::Scale(scale)];
+        let mut bytes = Vec::new();
+        Output::default()
+            .send(&mut bytes, &Up::Batch(5, commands), MAX_COMMAND, false)
+            .unwrap();
+        assert!(
+            matches!(Up::read(&mut bytes.as_slice()), Ok(Up::Batch(5, commands))
+            if matches!(&commands[..], [Command::FullscreenHide(true), Command::Scale(s)] if *s == scale))
+        );
+        // 最后一字节是手动百分比。损坏的值须在派发整批命令前拒绝。
+        *bytes.last_mut().unwrap() = 0;
+        assert!(Up::read(&mut bytes.as_slice()).is_err());
+        bytes.pop();
+        assert!(Up::read(&mut bytes.as_slice()).is_err());
+        assert_eq!(
+            Up::read(&mut &u32::MAX.to_le_bytes()[..])
+                .err()
+                .unwrap()
+                .kind(),
+            INVALID
+        );
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "island-native-fixture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Security", "Win32_System_Threading"] }

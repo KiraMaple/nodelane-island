@@ -1,0 +1,68 @@
+# 桌面 View
+
+用 `island.ui` 构建单个 View，填入 [Activity、Alert 或 Transient](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
+
+- [文字、图标和图像](content.md) · [滚动正文](content.md#滚动正文)
+- [按钮、开关、滑块和选择](controls.md)
+- [分页与短列表](navigation.md)
+- [进度、仪表与采样图](progress.md)
+- [画布指令](canvas.md) · [全幅背景](canvas.md#全幅背景)
+
+## 呈现与 Slot
+
+| 呈现 | 可填内容 |
+| --- | --- |
+| `compact` | `leading`、`trailing`。Alert 和 Transient 至少提供一侧 |
+| `minimal` | 单个 View，空间不足时显示。宜用符号、封面或进度环 |
+| `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot |
+
+Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
+
+宿主 0.4.2 起，`compact` 只填一侧时，在该 Slot 的根 View 上设 `frame = { w = "fit" }`，单单元胶囊就按内容宽度（最多 132 DIP）加两端边距收拢，最小宽度从 168 降到 34 DIP。`p.chip` 已自带 `fit`。只给子项设 `fit` 或同时填两侧时，胶囊沿用默认宽度规则。
+
+```lua
+local ui = island.ui
+local compact = { leading = ui.hstack {
+  frame = { w = "fit" }, spacing = 6, ui.ring(0.4), ui.ring(0.7),
+} }
+```
+
+宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布。它不占排版空间，也不计入有效内容。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
+
+Alert 不能声明 `xl`。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。
+
+## 栈布局
+
+`ui.hstack` 横排，`ui.vstack` 竖排，`ui.zstack` 层叠。`spacing` 指定间距，`align` 取 `start`、`center` 或 `end`。`ui.spacer(min?, opts?)` 从 `min` 起分配弹性空白。
+
+```lua
+local ui = island.ui
+local leading = ui.hstack { spacing = 6,
+  ui.symbol("Download", { shrink = false }),
+  ui.text("华东地区离线地图更新", { frame = { min_w = 24, max_w = 112 } }),
+  ui.text("86%", { style = "metric", layout_priority = 1 }),
+}
+```
+
+空间不够时，示例先压缩名称，尽量保留图标和读数。
+
+| 通用选项 | 规则 |
+| --- | --- |
+| `padding` | 数字设四边。`{8, 4}` 等同 `{x=8, y=4}`，可用 `left`、`right`、`top`、`bottom` 覆盖 |
+| `frame` | `w, h, min_w, max_w, min_h, max_h` 含内边距，单位 DIP，非负有限数，同轴最小值不超过最大值 |
+| `frame.w` | `fill` 从 0 起平分余宽，可用 `min_w` 预留。`fit` 按内容实测宽度收拢，弹性子项只在内部伸展 |
+| `layout_priority` | 有限数，默认 0。只在父栈主轴比较，值小的先压缩，同级按下限以上的长度等比压缩。不改变叠放顺序或 Activity 的 Priority |
+| `shrink` | 默认 `true`；`false` 把理想尺寸作为主轴下限 |
+| `opacity` | 整体透明度。View、快照和预览的颜色接受 `#RRGGBB` 或 `#RRGGBBAA`，按钮浅底和强提醒描边叠乘 alpha |
+
+先按边界限制尺寸，再分配余量；达到上限的项让出余量。下限之和超出 Slot 时先收紧间距，再等比压缩下限。宽或高为零的子树没有命中区，显式限为零也使迟到动作失效。`ui.list` 固定排版，只接受 `key` 和列表项。
+
+## Key 与迁移
+
+同一对象和操作保留 `key`。切换目标或动作时换 Key。普通 View 不能使用保留前缀 `\0list\0`（`\0` 是 NUL）。
+
+同一 Activity 或同一次 Transient 发布内，胶囊与展开体按显式 Key 或带 Key 容器内的相对子路径迁移。需要同时显示两份时用不同 Key。重复 Key 仅树序第一项获得稳定身份。
+
+宿主负责动效、拖动、融合和 Placement。插件不能读写位置。Alert 和 Transient 不可拖动。
+
+[API 目录](../index.md) · [发布与预览](../publication.md)

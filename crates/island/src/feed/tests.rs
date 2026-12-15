@@ -1,0 +1,292 @@
+use crate::feed::{Feed, normalize, screenshot};
+use anyhow::Result;
+use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
+#[path = "test_server.rs"]
+mod test_server;
+use test_server::{index, reply, server};
+
+#[test]
+fn canonical_index_and_rejected_aliases() -> Result<()> {
+    assert_eq!(
+        normalize(" HTTPS://Example.Org:443/ ")?,
+        "https://example.org/v3/index.json"
+    );
+    assert_eq!(
+        normalize("http://localhost:5000/feeds/plugins")?,
+        "http://localhost:5000/feeds/plugins/v3/index.json"
+    );
+    assert_eq!(
+        normalize("http://[::1]/v3/index.json/")?,
+        "http://[::1]/v3/index.json"
+    );
+    for invalid in [
+        "http://example.org",
+        "http://127.0.0.1.example.org",
+        "ftp://localhost",
+        "https://@example.org",
+        "https://name:secret@example.org",
+        "https://example.org?key=secret",
+        "https://example.org/v3/index.json#x",
+        "https://example.org/feeds/one/../two",
+        "https://example.org/feeds/a%2Fb",
+        "https://example.org/other/index.json",
+    ] {
+        assert!(normalize(invalid).is_err(), "{invalid}");
+    }
+    Ok(())
+}
+
+#[test]
+fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
+    for prefix in ["", "/feeds/plugins"] {
+        let (origin, requests) = server(|origin| {
+            let base = format!("{origin}{prefix}");
+            vec![
+                reply(200, &index(&base)),
+                reply(201, r#"{"id":"timer","version":"1.2.0"}"#),
+                reply(
+                    200,
+                    r#"{"totalHits":5,"data":[
+                    {"id":"timer","version":"1.2.0","totalDownloads":92,"versions":[{"downloads":4}]},
+                    {"id":"clock","version":"2.0.0"}]}"#,
+                ),
+                reply(
+                    200,
+                    r##"{"items":[
+                    {"@id":"#page/1.0.0/1.1.0","items":[
+                        {"catalogEntry":{"listed":true,"version":"1.0.0"}},
+                        {"catalogEntry":{"listed":false,"version":"1.1.0"}}]},
+                    {"@id":"#page/1.2.0/1.2.0","items":[
+                        {"catalogEntry":{"listed":true,"version":"1.2.0"}}]}]}"##,
+                ),
+                reply(404, "{}"),
+                reply(200, "<package/>"),
+                reply(200, "PK\0package"),
+                reply(200, "icon"),
+                reply(
+                    200,
+                    r#"{"readmeHtml":"<p>说明</p>","iconUrl":"file:///ignore"}"#,
+                ),
+                reply(200, r#"{"readmeHtml":null}"#),
+                reply(204, ""),
+            ]
+        });
+        let feed = Feed::connect(&format!("{origin}{prefix}/v3/index.json"))?;
+        feed.publish(b"PK\0\xff", "publisher")?;
+        let page = feed.clone().search("岛 +&", 1, 2)?;
+        assert_eq!(page.total, 5);
+        assert_eq!(page.items.len(), 2);
+        let hit = &page.items[0];
+        assert_eq!(hit.id, "timer");
+        assert_eq!(hit.version, "1.2.0");
+        assert_eq!(hit.downloads, Some(92));
+        assert_eq!(page.items[1].downloads, None);
+        assert_eq!(feed.versions("timer")?, ["1.0.0", "1.2.0"]);
+        assert!(feed.versions("missing")?.is_empty());
+        assert_eq!(feed.manifest("timer", "1.2.0")?, b"<package/>");
+        assert_eq!(feed.download("timer", "1.2.0")?, b"PK\0package");
+        assert_eq!(feed.icon("timer", "1.2.0")?, b"icon");
+        assert_eq!(
+            feed.readme("timer", "1.2.0")?.as_deref(),
+            Some("<p>说明</p>")
+        );
+        assert_eq!(feed.readme("timer", "1.0.0")?, None);
+        feed.unlist("timer", "1.2.0", "publisher")?;
+        for (method, path) in [
+            ("GET", "/v3/index.json"),
+            ("PUT", "/api/v2/package"),
+            ("GET", "/v3/search?q=%E5%B2%9B%20%2B%26&skip=1&take=2"),
+            ("GET", "/v3/registration/timer/index.json"),
+            ("GET", "/v3/registration/missing/index.json"),
+            ("GET", "/v3/flatcontainer/timer/1.2.0/timer.nuspec"),
+            ("GET", "/v3/flatcontainer/timer/1.2.0/timer.1.2.0.nupkg"),
+            ("GET", "/api/packages/timer/1.2.0/icon"),
+            ("GET", "/api/packages/timer/1.2.0/assets"),
+            ("GET", "/api/packages/timer/1.0.0/assets"),
+            ("DELETE", "/api/v2/package/timer/1.2.0"),
+        ] {
+            let (headers, data) = requests.try_recv()?;
+            assert_eq!(
+                headers.lines().next().unwrap(),
+                format!("{method} {prefix}{path} HTTP/1.1")
+            );
+            let headers = headers.to_ascii_lowercase();
+            assert_eq!(
+                headers.contains("x-nuget-apikey: publisher"),
+                method != "GET"
+            );
+            assert!(!headers.contains("authorization:") && !headers.contains("cookie:"));
+            if method == "PUT" {
+                assert!(headers.contains("content-type: application/octet-stream"));
+                assert_eq!(data, b"PK\0\xff");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_untrusted_endpoints_and_redirects_before_sending_secrets() -> Result<()> {
+    let (origin, requests) = server(|origin| {
+        let base = format!("{origin}/feeds/a");
+        let good = index(&base);
+        vec![
+            reply(
+                200,
+                &good.replace("/feeds/a/api/v2/package", "/feeds/b/api/v2/package"),
+            ),
+            reply(200, &good.replace("/api/v2/package", "/api/admin")),
+            reply(
+                200,
+                &good.replace(&format!("{base}/v3/search"), "http://127.0.0.1:1/v3/search"),
+            ),
+            reply(
+                200,
+                &good.replace("/feeds/a/v3/registration", "/v3/registration"),
+            ),
+            reply(200, &good.replace("PackageBaseAddress", "Other")),
+            reply(200, &good),
+            format!(
+                "HTTP/1.1 307 Redirect\r\nLocation: {origin}/api/v2/package\r\nContent-Length: 0\r\n\r\n"
+            ).into_bytes(),
+            reply(200, "ok"),
+        ]
+    });
+    let source = format!("{origin}/feeds/a");
+    for _ in 0..5 {
+        assert!(Feed::connect(&source).is_err());
+    }
+    let feed = Feed::connect(&source)?;
+    for invalid in ["", ".", "..", "../b", r"a\b", "v?key", "%2F", "1#x"] {
+        assert!(feed.versions(invalid).is_err());
+        assert!(feed.unlist("timer", invalid, "secret").is_err());
+    }
+    assert!(feed.publish(b"pkg", "key\r\nX-Bad: injected").is_err());
+    assert!(feed.publish(b"pkg", "secret").is_err());
+    assert_eq!(feed.icon("timer", "1.0.0")?, b"ok");
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 8);
+    assert!(sent[6].0.starts_with("PUT /feeds/a/api/v2/package "));
+    assert!(!sent[7].0.contains("secret"));
+    Ok(())
+}
+
+#[test]
+fn only_the_immutable_version_conflict_can_be_verified_as_a_retry() -> Result<()> {
+    let (origin, _requests) = server(|origin| {
+        let exists = r#"{"error":"This package version already exists; versions are immutable"}"#;
+        vec![
+            reply(200, &index(origin)),
+            reply(409, exists),
+            reply(409, r#"{"error":"Publication quota exceeded"}"#),
+            reply(403, r#"{"error":"Package belongs to another profile"}"#),
+            reply(401, r#"{"error":"secret"}"#),
+            reply(409, exists),
+        ]
+    });
+    let feed = Feed::connect(&origin)?;
+    feed.publish(b"pkg", "secret")?;
+    for reason in ["409", "其他发布者", "401"] {
+        let error = feed.publish(b"pkg", "secret").unwrap_err();
+        assert!(error.to_string().contains(reason));
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+    assert!(feed.unlist("timer", "1.0.0", "secret").is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_oversized_truncated_and_redirected_responses() -> Result<()> {
+    let (origin, _requests) =
+        server(|origin| {
+            vec![
+            reply(200, &index(origin)),
+            reply(
+                200,
+                r#"{"totalHits":2,"data":[{"id":"t","version":"1.0.0"}]}"#,
+            ),
+            "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n".into(),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40001\r\n{}\r\n0\r\n\r\n",
+                "a".repeat(0x40001)
+            ).into_bytes(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\nshort".into(),
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {origin}/elsewhere\r\nContent-Length: 0\r\n\r\n"
+            ).into_bytes(),
+            reply(200, "ok"),
+        ]
+        });
+    let feed = Feed::connect(&origin)?;
+    assert!(feed.search("island", 0, 0).is_err());
+    assert!(feed.download("timer", "1.0.0").is_err());
+    assert!(feed.manifest("timer", "1.0.0").is_err());
+    assert!(feed.icon("timer", "1.0.0").is_err());
+    assert!(feed.icon("timer", "1.0.0").is_err());
+    assert_eq!(feed.icon("timer", "1.0.0")?, b"ok");
+    Ok(())
+}
+
+#[test]
+fn https_starts_with_tls_on_loopback_too() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("https://{}", listener.local_addr()?);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut prefix = [0; 2];
+        socket.read_exact(&mut prefix).unwrap();
+        tx.send(prefix).unwrap();
+    });
+    assert!(Feed::connect(&url).is_err());
+    // TLS 握手记录；不能在证书验证前发送明文 HTTP。
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, [0x16, 0x03]);
+    Ok(())
+}
+
+#[test]
+fn only_anonymous_downloads_follow_the_environment_proxy() -> Result<()> {
+    const CHILD: &str = "ISLAND_TEST_ENV_PROXY";
+    if std::env::var_os(CHILD).is_some() {
+        let (base, _requests) = server(|base| vec![reply(200, &index(base)), reply(201, "")]);
+        Feed::connect(&base)?.publish(b"pkg", "publisher")?;
+        assert!(screenshot("https://img.example.invalid/1.png?v=2").is_err());
+        return Ok(());
+    }
+    // 只在子进程设置代理。拒绝隧道即可验证目标，不必安装测试证书或访问外网。
+    let (proxy, requests) = server(|_| vec![reply(502, "")]);
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env_remove("ALL_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("NO_PROXY")
+        .env("HTTPS_PROXY", proxy)
+        .output()?;
+    assert!(child.status.success());
+    let (headers, _) = requests.try_recv()?;
+    assert!(headers.starts_with("CONNECT img.example.invalid:443 HTTP/1.1\r\n"));
+    assert!(!headers.to_ascii_lowercase().contains("x-nuget-apikey"));
+    Ok(())
+}
+
+#[test]
+fn screenshot_never_connects_to_loopback() -> Result<()> {
+    let trap = TcpListener::bind("127.0.0.1:0")?;
+    let port = trap.local_addr()?.port();
+    for host in [
+        "http://127.0.0.1",
+        "https://127.1",
+        "https://localhost",
+        "https://[::ffff:127.0.0.1]",
+        "https://user:pass@127.0.0.1",
+    ] {
+        assert!(screenshot(&format!("{host}:{port}/image.png")).is_err());
+    }
+    trap.set_nonblocking(true)?;
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}

@@ -1,0 +1,363 @@
+use super::*;
+use island_core::view::{Canvas, CanvasOp, CanvasScroll, Color, Progress, ProgressBar, ViewKind};
+
+fn bar(value: f32, buffer: f32, indeterminate: bool) -> View {
+    View::new(ViewKind::ProgressBar(ProgressBar {
+        progress: Progress { value, color: None },
+        buffer: Some(buffer),
+        segments: 4,
+        track: Color::SURFACE_SUBTLE,
+        indeterminate,
+    }))
+    .key("sync")
+}
+
+fn sample(h: &Host) -> (f32, Option<f32>) {
+    let mut result = None;
+    h.stage.draw_commands(|c| {
+        if let Some(value) = c.progress {
+            assert!(result.is_none(), "同一读数只能绘制一次");
+            assert_eq!(c.thumb_radius, 0.);
+            assert!(c.buffer.is_none_or(|b| (value..=1.).contains(&b)));
+            result = Some((value, c.buffer));
+        }
+    });
+    result.unwrap()
+}
+
+pub(super) fn scrolling(vertical: bool, ms: u16) -> View {
+    View::new(ViewKind::Canvas(Canvas {
+        width: 16.,
+        height: 16.,
+        ops: [CanvasOp::Rect {
+            rect: Rect::new(2., 2., 6., 6.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }]
+        .into(),
+        scroll: Some(CanvasScroll {
+            vertical,
+            period_ms: ms.try_into().unwrap(),
+        }),
+        instant: false,
+    }))
+}
+
+#[test]
+fn scrolling_canvases_keep_independent_phases_only_while_visible() {
+    use island_core::{activity::Presentation, prefs::PreviewResponse, stage::preview};
+    let phases = |stage: &Stage<Monospace>| {
+        let mut phases = [None; 2];
+        stage.draw_commands(|cmd| {
+            if let Paint::Canvas(c) = cmd.paint
+                && let Some(scroll) = c.scroll
+            {
+                assert!(
+                    phases[usize::from(scroll.vertical)]
+                        .replace(cmd.phase)
+                        .is_none()
+                );
+            }
+        });
+        phases.map(Option::unwrap)
+    };
+    let background = |h: &Host| {
+        let mut phase = None;
+        h.stage.draw_commands(|c| {
+            if c.path.slot == Slot::Background {
+                assert_eq!(c.rect, h.blob(c.blob).contour.rect());
+                assert!(!c.interactive && !c.blocks_input && !c.migrating);
+                assert!(h.stage.has_background(c.blob) && phase.replace(c.phase).is_none());
+            }
+        });
+        phase
+    };
+    let mut a = snapshot("scene", 1);
+    a.views.compact_leading = Some(View::symbol("Clock").key("x"));
+    a.views.expanded.background = Some(scrolling(false, 23750).key("x"));
+    a.views.expanded.bottom = Some(scrolling(true, 800).key("y"));
+    let preview = preview::settled(
+        &PreviewResponse {
+            views: a.views.clone(),
+            accent: None,
+        },
+        Presentation::Expanded,
+        None,
+        Monospace,
+    )
+    .unwrap();
+    assert_eq!(phases(&preview), [0., 0.]);
+    assert!(preview.is_settled());
+    let mut h = Host::new(false);
+    h.upsert(a.clone());
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    h.click(h.center(Anchor::Dock));
+    for _ in 0..180 {
+        h.tick();
+        background(&h);
+    }
+    let mut anchor = false;
+    h.stage
+        .draw_commands(|c| anchor |= c.path.slot == Slot::CompactLeading);
+    assert!(anchor);
+    let mut last = phases(&h.stage);
+    let mut timings = Vec::with_capacity(864);
+    for tick in 0..864 {
+        if tick == 432 {
+            a.views.expanded.center = Some(View::text("updated", TextStyle::Title));
+            h.upsert(a.clone());
+        }
+        let start = Instant::now();
+        assert!(h.tick());
+        let now = phases(&h.stage);
+        timings.push(start.elapsed());
+        for (i, period) in [23.75, 0.8].into_iter().enumerate() {
+            let delta = (now[i] - last[i]).rem_euclid(1.);
+            assert!((delta - FRAME.as_secs_f32() / period).abs() < 1e-6);
+        }
+        last = now;
+    }
+    timings.sort_unstable();
+    let p99 = timings[(timings.len() * 99).div_ceil(100) - 1];
+    h.input(Input::ReducedMotion(true));
+    h.ticks(180);
+    assert_eq!(phases(&h.stage), last);
+    assert_eq!(h.ticks(144), 0);
+    h.input(Input::ReducedMotion(false));
+    for close in [Input::OutsideDown, Input::Hidden(true)] {
+        assert_eq!(h.ticks(144), 144);
+        let last = background(&h).unwrap();
+        h.input(close);
+        h.tick();
+        assert_eq!(background(&h), Some(last));
+        for _ in 0..180 {
+            h.tick();
+            assert!(background(&h).is_none_or(|p| p == last));
+        }
+        assert_eq!(h.ticks(144), 0);
+        assert_eq!(h.stage.next_deadline(), None);
+        if !h.stage.concealed() {
+            assert!(!h.stage.has_background(&BlobId::Expanded(Anchor::Dock)));
+            h.click(h.center(Anchor::Dock));
+        }
+    }
+    eprintln!(
+        "canvas 144 Hz: 6s=864 frames, advance+commands p99={p99:?}, reduced/hidden/closed 1s=0 frames"
+    );
+}
+
+#[test]
+fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
+    let phase = |h: &Host| {
+        let mut value = None;
+        h.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Canvas(c) if c.scroll.is_some()) {
+                value = Some(cmd.phase);
+            }
+        });
+        value.unwrap()
+    };
+    let mut h = Host::new(false);
+    let mut a = snapshot("scene", 1);
+    let mut cover = View::canvas(
+        22.,
+        22.,
+        [CanvasOp::Rect {
+            rect: Rect::new(0., 0., 22., 22.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }],
+    );
+    a.views.compact_leading = Some(View::zstack(
+        Align::Center,
+        vec![scrolling(false, 1200), cover.clone()],
+    ));
+    a.views.compact_trailing = Some(View::spinner(None, None));
+    h.upsert(a.clone());
+    h.ticks(180);
+    let paused = phase(&h);
+    assert_eq!(h.ticks(144), 144);
+    assert_eq!(phase(&h), paused);
+    a.views.compact_trailing = None;
+    h.upsert(a.clone());
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+
+    h.click(h.center(Anchor::Dock));
+    let mut ink = scrolling(true, 800);
+    for (width, frames) in [(22., 0), (f32::MIN_POSITIVE, 144)] {
+        if let ViewKind::Canvas(c) = &mut cover.kind {
+            c.width = width;
+        }
+        a.views.expanded.background = Some(View::zstack(
+            Align::Center,
+            vec![ink.clone(), cover.clone()],
+        ));
+        h.upsert(a.clone());
+        h.ticks(180);
+        assert_eq!(h.ticks(144), frames);
+    }
+    if let ViewKind::Canvas(c) = &mut ink.kind {
+        c.height = f32::MIN_POSITIVE;
+    }
+    a.views.expanded.background = Some(ink);
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
+fn a_held_page_drag_only_cycles_ink_inside_the_moving_page_mask() {
+    let cover = View::canvas(
+        64.,
+        38.,
+        [CanvasOp::Rect {
+            rect: Rect::new(0., 0., 64., 38.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }],
+    )
+    .key("cover");
+    for ink in [
+        View::spinner(Some(16.), None).key("spin"),
+        bar(0., 0., true).frame(Some(32.), Some(6.)),
+        scrolling(false, 1200).key("cloud"),
+    ] {
+        let mut h = Host::new(false);
+        let mut a = snapshot("sync", 1);
+        a.views.expanded.bottom = Some(View::pager(vec![ink, cover.clone()]).key("pages"));
+        h.upsert(a);
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let p = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
+        h.input(left_down(p));
+        // 相邻页的画布还没到位；本页完全滑出后休眠，拖回时立即恢复。
+        for (dy, frames) in [(8., 144), (44., 0), (8., 144)] {
+            h.input(Input::Move(Point::new(p.x, p.y - dy)));
+            h.ticks(180);
+            assert!(h.stage.capturing());
+            assert_eq!(h.ticks(144), frames);
+        }
+    }
+}
+
+#[test]
+fn buffered_progress_preserves_both_velocities_across_updates() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("sync", 1);
+    a.views.compact_leading = Some(View::progress(0.2, None).key("sync"));
+    h.upsert(a.clone());
+    h.ticks(180);
+    a.views.compact_leading = Some(bar(0.6, 0.9, false));
+    h.upsert(a.clone());
+    assert_eq!(sample(&h), (0.2, Some(0.2)));
+    h.ticks(6);
+    let halfway = sample(&h);
+    assert!(halfway.0 > 0.2 && halfway.1.unwrap() > halfway.0);
+    a.views.compact_leading = Some(bar(0.1, 0., false));
+    h.upsert(a);
+    assert_eq!(sample(&h), halfway);
+    h.tick();
+    let next = sample(&h);
+    assert!(next.0 > halfway.0 && next.1 > halfway.1);
+    h.ticks(180);
+    assert_eq!(sample(&h), (0.1, Some(0.1)));
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
+fn interrupting_the_same_keys_indeterminate_fade_restores_the_reading_and_sleeps() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("sync", 1);
+    a.views.compact_leading = Some(bar(0.6, 0.8, false));
+    h.upsert(a.clone());
+    h.ticks(180);
+    let mut busy = a.clone();
+    busy.views.compact_leading = Some(bar(0., 1., true));
+    h.upsert(busy);
+    h.ticks(6);
+    let mut layers = 0;
+    h.stage.draw_commands(|c| {
+        if let Paint::ProgressBar(b) = c.paint {
+            layers += 1;
+            assert!(c.opacity > 0. && c.opacity < 1.);
+            if b.indeterminate {
+                assert!(c.buffer.is_none());
+            } else {
+                assert_eq!((c.progress, c.buffer), (Some(0.6), Some(0.8)));
+            }
+        }
+    });
+    assert_eq!(layers, 2);
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(sample(&h), (0.6, Some(0.8)));
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
+fn indeterminate_progress_only_redraws_the_active_presentation() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("sync", 1);
+    a.views.expanded.bottom = Some(bar(0.8, 0.9, true));
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    let revisions = (
+        h.blob(&dock).content_revision,
+        h.blob(&expanded).content_revision,
+    );
+    let before = sample(&h);
+    assert_eq!(before.1, None);
+    assert_eq!(h.ticks(144), 144);
+    assert_ne!(sample(&h), before);
+    assert_eq!(h.blob(&dock).content_revision, revisions.0);
+    assert_ne!(h.blob(&expanded).content_revision, revisions.1);
+    assert!(
+        h.stage
+            .frame()
+            .clusters
+            .iter()
+            .all(|c| c.dirty && c.settled)
+    );
+    assert_eq!(h.stage.next_deadline(), None);
+
+    h.input(Input::ReducedMotion(true));
+    h.ticks(180);
+    assert_eq!(sample(&h), (0.5, None));
+    assert_eq!(h.ticks(144), 0);
+    h.input(Input::ReducedMotion(false));
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 144);
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn hidden_progress_pauses_without_catching_up_and_transparent_ink_sleeps() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("sync", 1);
+    a.views.compact_leading = Some(bar(0., 0., true));
+    h.upsert(a.clone());
+    h.ticks(180);
+    let before = sample(&h);
+    h.input(Input::Hidden(true));
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::Hidden(false));
+    h.tick();
+    assert!((sample(&h).0 - before.0).abs() < 0.015);
+    a.views.compact_leading = Some(bar(0., 0., true).opacity(0.));
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+}

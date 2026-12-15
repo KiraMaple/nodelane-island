@@ -1,0 +1,10 @@
+/target
+/dist
+/third_party/luajit/build
+*.dll
+*.lib
+*.pdb
+*.exp
+.vs/
+.idea/
+*.log

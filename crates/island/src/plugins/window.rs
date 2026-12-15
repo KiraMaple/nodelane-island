@@ -1,0 +1,332 @@
+//! 一个窗口对应一个后台服务；关窗时连同订阅、会话和预览请求一起释放。
+mod interaction;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use super::{Runtime, tray};
+use crate::autostart;
+use anyhow::{Context, Result, bail, ensure};
+use interaction::Preview;
+use island_core::{
+    activity::ChannelId,
+    prefs::window::{AppUpdate, Command, Open, Snapshot},
+    stage::Input,
+};
+use island_script::{DiagnosticsSubscription, PrefsSession};
+use island_win::{
+    open_path, open_text_file,
+    preferences::{Backend, Preferences},
+};
+use std::{os::windows::io::BorrowedHandle, path::PathBuf, sync::Arc};
+
+pub(super) fn installed(
+    controls: Arc<tray::Tray>,
+    runtime: &Result<Arc<Runtime>>,
+) -> Arc<Preferences> {
+    // 常驻工厂不持有运行时；仅打开的窗口阻止 Supervisor 退出。
+    let source = runtime
+        .as_ref()
+        .map(Arc::downgrade)
+        .map_err(|e| format!("插件运行时启动失败：{e}"));
+    Arc::new(Preferences::new(move || {
+        let start = || {
+            let runtime = source
+                .as_ref()
+                .map_err(Clone::clone)?
+                .upgrade()
+                .ok_or("插件运行时已关闭")?;
+            Window::connect(controls.clone(), runtime).map_err(|e| e.to_string())
+        };
+        match start() {
+            Ok(service) => Box::new(service),
+            Err(error) => Box::new(Unavailable {
+                controls: controls.clone(),
+                error: error.into(),
+                mode: tray::Mode::Installed,
+            }),
+        }
+    }))
+}
+
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
+pub(crate) fn demo_preferences(controls: Arc<tray::Tray>) -> Arc<Preferences> {
+    Arc::new(Preferences::new(move || {
+        Box::new(Unavailable {
+            controls: controls.clone(),
+            error: "演示模式未加载插件，偏好设置仅在正常启动时可用".into(),
+            mode: tray::Mode::Demo,
+        })
+    }))
+}
+
+struct Unavailable {
+    controls: Arc<tray::Tray>,
+    error: Arc<str>,
+    mode: tray::Mode,
+}
+
+impl Backend for Unavailable {
+    fn snapshot(&mut self) -> Snapshot {
+        Snapshot {
+            hidden: self.controls.paused(),
+            error: Some(self.error.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        match command {
+            Command::Resume => self.controls.set_paused(false),
+            Command::Inspect(_) | Command::Select(_) => Ok(()),
+            Command::Open(open) if matches!(self.mode, tray::Mode::Installed) => {
+                open_location(open, None)
+            }
+            _ => return Err(self.error.to_string()),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn handles(&self) -> Vec<BorrowedHandle<'_>> {
+        Vec::new()
+    }
+
+    fn monitor_point(&self) -> Option<(i32, i32)> {
+        Some(self.controls.ui.monitor_point())
+    }
+}
+
+fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
+    match open {
+        Open::Config => tray::edit_config()?,
+        Open::Logs | Open::State => {
+            let local =
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
+            let path = local.join("Island").join(if matches!(open, Open::Logs) {
+                "logs"
+            } else {
+                "state"
+            });
+            std::fs::create_dir_all(&path)?;
+            open_path(&path)?;
+        }
+        Open::Source(path) => {
+            ensure!(
+                dev_root.is_some_and(|root| path.starts_with(root))
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")),
+                "仅可打开开发目录中的插件源码"
+            );
+            open_text_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+struct Window {
+    controls: Arc<tray::Tray>,
+    runtime: Arc<Runtime>,
+    diagnostics: DiagnosticsSubscription,
+    _hotkey: Box<dyn Send>,
+    state: Snapshot,
+    selected: Option<Arc<str>>,
+    inspecting: bool,
+    generation: Option<u64>,
+    session: Option<PrefsSession>,
+    sequence: u64,
+    visible: Vec<ChannelId>,
+    cards: Vec<Preview>,
+    trial: Option<Preview>,
+}
+
+impl Window {
+    fn connect(controls: Arc<tray::Tray>, runtime: Arc<Runtime>) -> Result<Self> {
+        let routes = runtime.routes.clone();
+        let diagnostics = routes.subscribe_diagnostics()?;
+        let hotkey = controls
+            .ui
+            .subscribe_hotkey(move || routes.notify_diagnostics());
+        Ok(Self {
+            controls,
+            state: Snapshot {
+                dev_root: runtime.dev_root.clone(),
+                ..Snapshot::default()
+            },
+            runtime,
+            diagnostics,
+            _hotkey: Box::new(hotkey),
+            selected: None,
+            inspecting: false,
+            generation: None,
+            session: None,
+            sequence: 0,
+            visible: Vec::new(),
+            cards: Vec::new(),
+            trial: None,
+        })
+    }
+
+    fn dispatch(&mut self, command: Command) -> Result<()> {
+        let runtime = &self.runtime;
+        match command {
+            Command::Store(action) => {
+                // 排空商店后不能再开始新的下载；取消或失败时立即恢复。
+                ensure!(
+                    !matches!(runtime.updates.snapshot(), AppUpdate::Installing),
+                    "正在更新 NodeLane Island"
+                );
+                runtime.store.send(action)?;
+            }
+            Command::CheckUpdate => runtime.updates.check(&runtime.routes, None),
+            Command::InstallUpdate(setup) => runtime.updates.install(
+                &runtime.routes,
+                setup,
+                self.controls.ui.clone(),
+                runtime.store.drained()?,
+            )?,
+            Command::Resume => self.controls.set_paused(false)?,
+            Command::Reload(id) => runtime.supervisor.reload_plugin(id),
+            Command::Retry(id) => ensure!(
+                runtime.supervisor.clear_safe_mode_and_reload(&id),
+                "插件已不在 Safe Mode 隔离中"
+            ),
+            Command::Enable(id, enabled) => {
+                runtime.enable(&id, enabled)?;
+                if !enabled {
+                    self.trial.take_if(|trial| trial.channel.plugin == id);
+                }
+            }
+            Command::NotificationSource(generation, source, enabled) => {
+                runtime.notification_source(generation, source, enabled)?;
+            }
+            Command::Priorities(changes) => runtime.priorities(changes)?,
+            Command::Return(members) => {
+                // 点击后到执行前可能停用或卸载成员；Stage 另行防止归位刚合并的新组。
+                let snapshot = runtime.routes.diagnostics();
+                ensure!(
+                    members.iter().all(|id| snapshot
+                        .plugin(&id.plugin)
+                        .is_some_and(|p| p.health.running())),
+                    "停放组中有插件未运行，请先恢复后再归位"
+                );
+                self.controls.ui.send(Input::ReturnMembers(members))?;
+            }
+            Command::Prune(mut members) => {
+                let snapshot = runtime.routes.diagnostics();
+                // 安装记录或入口读取失败时，缺席不足以证明已卸载。
+                ensure!(
+                    !snapshot.scanning
+                        && snapshot.config_error.is_none()
+                        && snapshot.rejected.is_empty(),
+                    "请在插件加载完成且无错误后清理失效的停放位置"
+                );
+                members.retain(|id| snapshot.plugin(&id.plugin).is_none());
+                if !members.is_empty() {
+                    self.controls.ui.send(Input::PruneMembers(members))?;
+                }
+            }
+            Command::Channel(id, edit) => {
+                runtime.channel(&id, edit)?;
+                // 配置落盘和路由更新之间有间隔；已受理的策略变更立即撤销该渠道旧试发。
+                self.trial.take_if(|trial| trial.channel == id);
+            }
+            Command::Inspect(id) => self.select(Some(id), true),
+            Command::Select(plugin) => self.select(plugin, false),
+            Command::Action { session, event } => {
+                runtime.writable()?;
+                ensure!(
+                    self.state.session.as_ref().is_some_and(|s| s.id == session)
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.action(event.id, event.payload)),
+                    "偏好会话已过期或暂时繁忙"
+                );
+            }
+            Command::VisibleChannels(ids) => self.visible = ids,
+            Command::TestAlert(id) => self.test_alert(id),
+            Command::Setting { plugin, key, value } => runtime.setting(&plugin, &key, value)?,
+            Command::Secret {
+                plugin,
+                key,
+                expected_slot,
+                value,
+            } => {
+                runtime.writable()?;
+                runtime
+                    .writers
+                    .config
+                    .secret(plugin, key, expected_slot, value)?;
+            }
+            Command::Undo(id) => {
+                runtime.writable()?;
+                runtime.writers.config.undo(id)?;
+            }
+            Command::Monitor(policy) => runtime.monitor(policy)?,
+            Command::Scale(scale) => runtime.scale(scale)?,
+            Command::IdleVisible(visible) => runtime.idle_visible(visible)?,
+            Command::Motion(policy) => runtime.motion(policy)?,
+            Command::FullscreenHide(hide) => runtime.fullscreen_hide(hide)?,
+            Command::Autostart(enabled) => {
+                runtime.writable()?;
+                autostart::set_enabled(enabled).context("更改开机自动启动失败")?;
+                self.state.environment.autostart = enabled;
+            }
+            Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
+            Command::Open(open) => open_location(open, runtime.dev_root.as_deref())?,
+            Command::Accessibility => bail!("此操作需要偏好窗口"),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // 商店服务跨窗口保留更新结果；本地导入文件只属于当前详情。
+        let _ = self
+            .runtime
+            .store
+            .send(island_core::prefs::store::Action::CloseDetail);
+    }
+}
+
+impl Backend for Window {
+    fn welcome_activated(&self) {
+        if let Ok(Some(dir)) = super::update::installation() {
+            super::consume_welcome(dir);
+        }
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        if let Some(snapshot) = self.diagnostics.try_take(self.selected.as_deref()) {
+            self.update(snapshot);
+            self.runtime.store.sync();
+        }
+        self.state.store = self.runtime.store.snapshot();
+        self.state.environment.update = self.runtime.updates.snapshot();
+        self.state.hidden = self.controls.paused();
+        self.sync_selection();
+        self.drain_previews();
+        self.state.clone()
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        self.dispatch(command).map_err(|error| format!("{error:#}"))
+    }
+
+    fn handles(&self) -> Vec<BorrowedHandle<'_>> {
+        let mut handles = vec![self.diagnostics.wake_handle()];
+        if let Some(session) = &self.session {
+            handles.push(session.wake_handle());
+        }
+        for preview in self.cards.iter().chain(&self.trial) {
+            handles.push(preview.pending.wake_handle());
+        }
+        handles
+    }
+
+    fn monitor_point(&self) -> Option<(i32, i32)> {
+        Some(self.controls.ui.monitor_point())
+    }
+}

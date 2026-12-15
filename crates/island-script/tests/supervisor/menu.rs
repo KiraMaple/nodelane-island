@@ -1,0 +1,330 @@
+use super::*;
+use island_core::arbiter::PluginPolicy;
+use std::sync::Arc;
+
+#[test]
+fn invalid_startup_toml_supplies_the_default_shortcut_until_a_valid_config_arrives() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "p.lua",
+        "p",
+        "island.activity {priority=8}",
+    );
+    let file = config.join("config.toml");
+    fs::write(&file, "unfinished = [").unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()));
+    fs::write(&file, "hotkey = 'Alt+F7'").unwrap();
+    let repaired = rt.until(|i| upsert(i, "p", 8));
+    assert!(repaired.iter().any(|i| matches!(i, Input::Hotkey(c)
+        if c.enabled && c.binding == "Alt+F7".parse().unwrap())));
+}
+
+#[test]
+fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    assert_eq!(run_child(&root.0, "invalid-hotkey"), 0);
+}
+
+pub(super) fn check_invalid_hotkey(root: &Path) {
+    let errors = config_rejections();
+    let config = root.join("config");
+    let plugins = config.join("plugins");
+    write_entry(&plugins, "p.lua", "p", "island.activity {priority=8}");
+    let file = config.join("config.toml");
+    let diagnostic_path = file.display().to_string();
+    let warning = |marker: &str| {
+        receive_until(&errors, |e| {
+            e.contains(&diagnostic_path) && e.contains(marker)
+        });
+    };
+    let write = |fields, priority| {
+        fs::write(&file, format!("{fields}\n[plugins.p]\npriority={priority}")).unwrap();
+    };
+    write("hotkey='oops'", 11);
+    let rt = Runtime::open(root);
+    warning("oops");
+    let initial = rt.until(|i| upsert(i, "p", 8));
+    let configured = |i: &Input, priority| {
+        matches!(i, Input::Configure(id, policy)
+        if id.as_ref() == "p" && policy.priority == Some(priority))
+    };
+    assert!(initial.iter().any(|i| configured(i, 11)));
+    assert!(
+        initial
+            .iter()
+            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+    );
+    let handle = rt.routes.generation("p").unwrap().handle;
+
+    write("hotkey='Ctrl+Alt+Space'", 12);
+    let valid = rt.until(|i| configured(i, 12));
+    assert!(valid.iter().any(|i| matches!(i, Input::Hotkey(c)
+        if c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
+    for (bad, marker, line, priority) in [
+        ("hotkey_enabled=false\nhotkey='Win+L'", "Win+L", 2, 13),
+        ("hotkey=123", "hotkey expects a string", 1, 14),
+        (
+            "hotkey_enabled='invalid'\nhotkey='Ctrl+F9'",
+            "hotkey_enabled",
+            1,
+            15,
+        ),
+    ] {
+        write(bad, priority);
+        warning(marker);
+        let error = island_script::discover(&config)
+            .unwrap()
+            .hotkey
+            .unwrap_err();
+        assert_eq!(error.line(), Some(line));
+        let inputs = rt.until(|i| configured(i, priority));
+        assert!(
+            !inputs
+                .iter()
+                .any(|i| matches!(i, Input::Hotkey(_) | Input::Reload(_)))
+        );
+        assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
+    }
+
+    write_entry(&plugins, "p.lua", "p", "island.activity {priority=9}");
+    rt.until(|i| upsert(i, "p", 9));
+    assert_ne!(rt.routes.generation("p").unwrap().handle, handle);
+    write("", 16);
+    let restored = rt.until(|i| configured(i, 16));
+    assert!(
+        restored
+            .iter()
+            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+    );
+}
+
+#[test]
+fn hidden_idle_survives_unrelated_edits_until_the_override_is_reset() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(&config.join("plugins"), "p.lua", "p", "");
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| matches!(i, Input::IdleVisible(true)));
+    let file = config.join("config.toml");
+    fs::write(&file, "idle_visible=false").unwrap();
+    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    fs::write(&file, "idle_visible=false\n[plugins.p]\npriority=32").unwrap();
+    let edit = rt
+        .until(|i| matches!(i, Input::Configure(id, p) if &**id == "p" && p.priority == Some(32)));
+    assert!(!edit.iter().any(|i| matches!(i, Input::IdleVisible(_))));
+    fs::write(&file, "[plugins.p]\npriority=32").unwrap();
+    rt.until(|i| matches!(i, Input::IdleVisible(true)));
+}
+
+#[test]
+fn shortcut_edits_keep_the_binding_while_disabled_and_each_key_reverts_independently() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "p.lua",
+        "p",
+        "island.activity {priority=8}",
+    );
+    let rt = Runtime::open(&root.0);
+    let initial = rt.until(|i| upsert(i, "p", 8));
+    assert!(
+        initial
+            .iter()
+            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+    );
+    let handle = rt.routes.generation("p").unwrap().handle;
+    let file = config.join("config.toml");
+    let check = |enabled, binding: &str| {
+        let config = HotkeyConfig {
+            enabled,
+            binding: binding.parse().unwrap(),
+        };
+        rt.until(|i| matches!(i, Input::Hotkey(c) if *c == config));
+        assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
+    };
+    fs::write(&file, "hotkey = 'Ctrl + Shift + F8'").unwrap();
+    check(true, "Ctrl+Shift+F8");
+    fs::write(&file, "hotkey_enabled = false\nhotkey = 'Ctrl+Shift+F8'").unwrap();
+    check(false, "Ctrl+Shift+F8");
+    fs::write(&file, "hotkey_enabled = false").unwrap();
+    check(false, "Win+Alt+I");
+    fs::remove_file(file).unwrap();
+    check(true, "Win+Alt+I");
+}
+
+#[test]
+fn only_config_saves_and_reload_all_retry_an_unchanged_shortcut() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let plugins = config.join("plugins");
+    write_entry(&plugins, "p.lua", "p", "");
+    let rt = Runtime::open(&root.0);
+    let supervisor = rt.host.as_ref().unwrap();
+    // 同一轮重扫先下发快捷键，再下发插件策略，用后者确认这一轮的请求已收齐。
+    let requests = || {
+        rt.until(|i| matches!(i, Input::Configure(..)))
+            .into_iter()
+            .filter_map(|i| match i {
+                Input::Hotkey(c) => Some(c),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(requests(), [HotkeyConfig::default()]);
+    let file = config.join("config.toml");
+    let save = || fs::write(&file, "hotkey = 'Ctrl+Alt+Space'").unwrap();
+    let replacement = HotkeyConfig {
+        enabled: true,
+        binding: "Ctrl+Alt+Space".parse().unwrap(),
+    };
+    save();
+    assert_eq!(requests(), [replacement]);
+
+    supervisor.reload_plugin("p");
+    assert!(requests().is_empty());
+    write_entry(&plugins, "p.lua", "p", "-- edited");
+    assert!(requests().is_empty());
+
+    // 首次改绑可能冲突，原样保存和重载全部都应再次请求同一组合键。
+    save();
+    assert_eq!(requests(), [replacement]);
+    supervisor.reload_all();
+    assert_eq!(requests(), [replacement]);
+
+    fs::write(&file, "hotkey = 'Ctrl+F12'").unwrap();
+    assert!(requests().is_empty());
+    supervisor.reload_all();
+    assert!(requests().is_empty());
+}
+
+#[test]
+fn manual_reload_replaces_only_the_selected_enabled_plugin() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    for id in ["first", "second", "disabled"] {
+        write_entry(
+            &config.join("plugins"),
+            &format!("{id}.lua"),
+            id,
+            "island.activity {priority=8}",
+        );
+    }
+    fs::write(
+        config.join("config.toml"),
+        "[plugins.disabled]\nenabled=false",
+    )
+    .unwrap();
+    let rt = Runtime::open(&root.0);
+    let mut pending = vec!["first", "second"];
+    rt.until(|i| {
+        pending.retain(|id| !upsert(i, id, 8));
+        pending.is_empty()
+    });
+    let handle = |id| rt.routes.generation(id).unwrap().handle;
+    let (first, second) = (handle("first"), handle("second"));
+    let supervisor = rt.host.as_ref().unwrap();
+    supervisor.reload_plugin("disabled");
+    supervisor.reload_plugin("missing");
+    supervisor.reload_plugin("second");
+    let received = rt.until(|i| upsert(i, "second", 8));
+    let reloads: Vec<_> = received
+        .iter()
+        .filter_map(|i| match i {
+            Input::Reload(id) => Some(id.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reloads, ["second"]);
+    assert_ne!(handle("second"), second);
+    assert_eq!(handle("first"), first);
+    assert!(rt.routes.generation("disabled").is_none());
+    assert!(rt.routes.generation("missing").is_none());
+}
+
+#[test]
+fn pending_channel_edits_survive_reload_until_the_writer_releases_them() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "p.lua",
+        "p",
+        "island.activity {priority=8}",
+    );
+    let file = config.join("config.toml");
+    let original =
+        "# user comment\n[plugins.p.channels.alert]\nlevel = 'peek'\nbreak_fullscreen = true\n";
+    fs::write(&file, original).unwrap();
+    let pending = Arc::new(Mutex::new(None));
+    let source = pending.clone();
+    let mut routes = PluginRouter::default();
+    routes.set_policy_source(move |_| Ok(source.lock().unwrap().clone()), || {});
+    let rt = Runtime::start(&root.0, routes, |input, tx| tx.send(input).is_ok());
+    rt.until(|i| upsert(i, "p", 8));
+    let handle = rt.routes.generation("p").unwrap().handle;
+    let supervisor = rt.host.as_ref().unwrap();
+    let configured = || {
+        let inputs = rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "p"));
+        let Some(Input::Configure(_, policy)) = inputs.into_iter().last() else {
+            unreachable!("waited for the policy")
+        };
+        policy
+    };
+    let activity = "[plugins.p.channels.default]\nresident = 'on_demand'";
+    *pending.lock().unwrap() = Some(format!("{original}{activity}"));
+    supervisor.refresh_preferences();
+    let policy = configured();
+    assert_eq!(policy.name.as_deref(), Some("p"));
+    assert_eq!(
+        policy.overrides["default"].resident,
+        Some(Residency::OnDemand)
+    );
+    assert_eq!(policy.overrides["alert"].enabled, None);
+
+    let both = format!("{original}enabled = false\n{activity}");
+    *pending.lock().unwrap() = Some(both.clone());
+    supervisor.refresh_preferences();
+    let check = |policy: &PluginPolicy| {
+        assert_eq!(
+            policy.overrides["default"].resident,
+            Some(Residency::OnDemand)
+        );
+        let alert = policy.overrides["alert"];
+        assert_eq!(alert.enabled, Some(false));
+        assert_eq!(alert.level, Some(InterruptionLevel::Peek));
+        assert_eq!(alert.break_fullscreen, Some(true));
+    };
+    check(&configured());
+    assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    supervisor.reload_plugin("p");
+    check(&configured());
+    rt.until(|i| upsert(i, "p", 8));
+
+    // 写入器落盘后退出覆盖；后续修改以文件为准，不再叠加会话内的旧菜单选择。
+    *pending.lock().unwrap() = None;
+    fs::write(&file, format!("hotkey_enabled = false\n{both}")).unwrap();
+    check(&configured());
+    fs::write(
+        &file,
+        format!("{original}enabled = true\n[plugins.p.channels.default]\nresident = 'always'"),
+    )
+    .unwrap();
+    let edited = configured();
+    assert_eq!(
+        edited.overrides["default"].resident,
+        Some(Residency::Always)
+    );
+    assert_eq!(edited.overrides["alert"].enabled, Some(true));
+}

@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/island-core",
+    "crates/island-win",
+    "crates/island-win/preferences",
+    "crates/island-script",
+    "crates/island",
+    "crates/island-script/fixtures/native-dep",
+    "crates/island-script/fixtures/native-module",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.4.2"
+edition = "2024"
+rust-version = "1.100"
